@@ -21,25 +21,41 @@ install_build_deps() {
 	DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${missing[@]}"
 }
 
-# apt has no per-package hook, so dpkg reruns this script after every package run.
-# The run changes nothing unless an nginx upgrade left the modules behind or the WAF files differ.
-# The hook runs as root without SUDO_USER, so it gets the resolved BUILD_DIR explicitly.
+# apt has no per-package hook, so dpkg runs a lightweight module-only check after package runs.
+# The systemd pre-start hook already rebuilds modules before nginx.service starts, so this hook only catches packages that reload instead of restarting.
+# The hooks run as root without SUDO_USER, so they receive the resolved BUILD_DIR explicitly.
 install_update_hook() {
 	local hook="$ROOT/etc/apt/apt.conf.d/99nginx-waf"
 	local scripts
 	scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 	if ! hook_is_safe "$(dirname "$scripts")"; then
 		rm -f -- "$hook"
+		remove_systemd_hook
 		return 0
 	fi
+	install_systemd_hook "$scripts/update-deb.sh"
 	mkdir -p "$(dirname "$hook")"
-	printf 'DPkg::Post-Invoke { "/usr/bin/env BUILD_DIR=%s %s/update-deb.sh || true"; };\n' "$BUILD_DIR" "$scripts" >"$hook"
+	printf 'DPkg::Post-Invoke { "/usr/bin/env BUILD_DIR=%s %s/update-deb.sh --on-upgrade || true"; };\n' "$BUILD_DIR" "$scripts" >"$hook"
 	info "Installed the update hook at $hook"
 }
 
 grep -qx 'ID=ubuntu' "$ROOT/etc/os-release" || die "this script supports Ubuntu only"
-info "Starting WAF update on Ubuntu"
-ensure_modules
-sync_waf
-install_update_hook
-info "WAF update finished"
+[ "$#" -le 1 ] || die "unexpected argument: $2"
+case "${1:-}" in
+	"")
+		info "Starting WAF update on Ubuntu"
+		ensure_modules
+		sync_waf
+		install_update_hook
+		info "WAF update finished"
+		;;
+	--modules-only)
+		ensure_modules --no-restart
+		;;
+	--on-upgrade)
+		ensure_modules
+		;;
+	*)
+		die "unknown option: $1"
+		;;
+esac

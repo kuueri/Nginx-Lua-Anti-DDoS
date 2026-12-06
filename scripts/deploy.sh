@@ -30,6 +30,7 @@ rm -rf $dest/scripts $dest/config $dest/lua
 mkdir -p $dest
 cp -r $tmp/scripts $tmp/config $tmp/lua $dest/
 chown -R root:root $dest
+chmod -R go-w $dest
 rm -rf $tmp
 if grep -qx ID=ubuntu $ROOT/etc/os-release; then p=deb; else p=rpm; fi
 if [ -f $ROOT/etc/nginx/lua/waf-local-overrides.lua ]; then s=update; else s=install; fi

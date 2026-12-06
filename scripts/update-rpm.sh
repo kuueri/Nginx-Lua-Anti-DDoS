@@ -21,32 +21,76 @@ install_build_deps() {
 	dnf install -y -q "${missing[@]}"
 }
 
-# dnf reruns this script right after any nginx package changes, so an upgrade never waits on a person to rebuild the modules.
-# The hook runs as root without SUDO_USER, so it gets the resolved BUILD_DIR explicitly.
+is_dnf5() {
+	local ver
+	if [ -n "$ROOT" ]; then
+		[ -d "$ROOT/etc/dnf/libdnf5-plugins" ]
+		return
+	fi
+	ver="$(dnf --version 2>/dev/null || true)"
+	grep -qi 'dnf5' <<<"$ver"
+}
+
+# The systemd pre-start hook rebuilds incompatible modules before nginx.service starts, even without a dnf plugin.
+# A dnf4 or dnf5 post-transaction hook also runs a lightweight module check for packages that only reload or send USR2.
+# Both hooks run as root without SUDO_USER, so they receive the resolved BUILD_DIR explicitly.
 install_update_hook() {
-	local plugin=python3-dnf-plugin-post-transaction-actions
-	local action="$ROOT/etc/dnf/plugins/post-transaction-actions.d/nginx-waf.action"
-	local scripts
+	local action4="$ROOT/etc/dnf/plugins/post-transaction-actions.d/nginx-waf.action"
+	local action5="$ROOT/etc/dnf/libdnf5-plugins/actions.d/nginx-waf.actions"
+	local scripts plugin
 	scripts="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 	if ! hook_is_safe "$(dirname "$scripts")"; then
-		rm -f -- "$action"
+		rm -f -- "$action4" "$action5"
+		remove_systemd_hook
 		return 0
 	fi
-	if ! rpm -q "$plugin" >/dev/null 2>&1; then
-		info "Installing $plugin for the update hook"
-		if ! dnf install -y -q "$plugin"; then
-			warn "cannot install $plugin; run update-rpm.sh by hand after every nginx upgrade"
-			return 0
+	install_systemd_hook "$scripts/update-rpm.sh"
+	if is_dnf5; then
+		plugin=libdnf5-plugin-actions
+		if ! rpm -q "$plugin" >/dev/null 2>&1; then
+			info "Installing $plugin for the dnf5 update hook"
+			if ! dnf install -y -q "$plugin"; then
+				warn "cannot install $plugin; the systemd pre-start hook will still rebuild modules before nginx restarts"
+				return 0
+			fi
 		fi
+		mkdir -p "$(dirname "$action5")"
+		printf 'post_transaction:nginx*:in::/usr/bin/env BUILD_DIR=%s %s/update-rpm.sh --on-upgrade\n' "$BUILD_DIR" "$scripts" >"$action5"
+		rm -f -- "$action4"
+		info "Installed the dnf5 update hook at $action5"
+	else
+		plugin=python3-dnf-plugin-post-transaction-actions
+		if ! rpm -q "$plugin" >/dev/null 2>&1; then
+			info "Installing $plugin for the update hook"
+			if ! dnf install -y -q "$plugin"; then
+				warn "cannot install $plugin; the systemd pre-start hook will still rebuild modules before nginx restarts"
+				return 0
+			fi
+		fi
+		mkdir -p "$(dirname "$action4")"
+		printf 'nginx*:in:/usr/bin/env BUILD_DIR=%s %s/update-rpm.sh --on-upgrade\n' "$BUILD_DIR" "$scripts" >"$action4"
+		rm -f -- "$action5"
+		info "Installed the update hook at $action4"
 	fi
-	mkdir -p "$(dirname "$action")"
-	printf 'nginx*:in:/usr/bin/env BUILD_DIR=%s %s/update-rpm.sh\n' "$BUILD_DIR" "$scripts" >"$action"
-	info "Installed the update hook at $action"
 }
 
 grep -qE '^ID(_LIKE)?=.*(rhel|fedora)' "$ROOT/etc/os-release" || die "this script supports RPM-based systems (RHEL family) only"
-info "Starting WAF update on an RPM-based system"
-ensure_modules
-sync_waf
-install_update_hook
-info "WAF update finished"
+[ "$#" -le 1 ] || die "unexpected argument: $2"
+case "${1:-}" in
+	"")
+		info "Starting WAF update on an RPM-based system"
+		ensure_modules
+		sync_waf
+		install_update_hook
+		info "WAF update finished"
+		;;
+	--modules-only)
+		ensure_modules --no-restart
+		;;
+	--on-upgrade)
+		ensure_modules
+		;;
+	*)
+		die "unknown option: $1"
+		;;
+esac

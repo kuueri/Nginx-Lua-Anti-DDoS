@@ -17,6 +17,8 @@ OVERRIDES_FILE="etc/nginx/lua/waf-local-overrides.lua"
 BAN_FILE="etc/nginx/lua/waf-ban.lua"
 STATS_FILE="etc/nginx/lua/waf-stats.lua"
 HTTP_CONF="etc/nginx/conf.d/waf.conf"
+SYSTEMD_UNIT="etc/systemd/system/nginx-waf-modules.service"
+SYSTEMD_DROPIN="etc/systemd/system/nginx.service.d/waf-modules.conf"
 FILES=("$WAF_FILE" "$OVERRIDES_FILE" "$BAN_FILE" "$STATS_FILE" "$HTTP_CONF")
 WORK_DIR=""
 
@@ -117,48 +119,14 @@ SOURCES=(openresty/luajit2 vision5/ngx_devel_kit openresty/lua-nginx-module open
 
 # Builds only what is missing, so a rebuild after an nginx upgrade reuses everything else.
 # The calling script defines install_build_deps for its package manager.
-build_lua_module() {
-	local ver src modules_path repo
-	ver="$("$NGINX_BIN" -v 2>&1 | sed -n 's#.*nginx/##p')"
-	[ -n "$ver" ] || die "cannot detect nginx version"
-	info "Detected nginx $ver"
-
-	install_build_deps
-	install -d -m 0755 "$BUILD_DIR"
-	for repo in "${SOURCES[@]}"; do
-		if [ ! -d "$BUILD_DIR/${repo#*/}" ]; then
-			info "Downloading $repo"
-			git clone -q --depth=1 "https://github.com/$repo.git" "$BUILD_DIR/${repo#*/}"
-		fi
-	done
-
-	if [ ! -e "$ROOT$LUAJIT_LIB/libluajit-5.1.so" ]; then
-		info "Building LuaJIT into ${LUAJIT_LIB%/lib}"
-		make -C "$BUILD_DIR/luajit2" -j"$(nproc)" PREFIX="${LUAJIT_LIB%/lib}"
-		make -C "$BUILD_DIR/luajit2" install PREFIX="${LUAJIT_LIB%/lib}" DESTDIR="$ROOT"
-	fi
-	# lua-nginx-module refuses to start without resty.core.
-	if [ ! -e "$ROOT$LUA_LIB_DIR/resty/core.lua" ]; then
-		info "Installing lua-resty-core and lua-resty-lrucache into $LUA_LIB_DIR"
-		make -C "$BUILD_DIR/lua-resty-core" install PREFIX=/usr/local DESTDIR="$ROOT"
-		make -C "$BUILD_DIR/lua-resty-lrucache" install PREFIX=/usr/local DESTDIR="$ROOT"
-	fi
-
-	modules_path="$(modules_path)"
-	mkdir -p "$modules_path"
-	src="$BUILD_DIR/nginx-$ver"
-	if [ ! -d "$src" ]; then
-		info "Downloading nginx $ver source"
-		wget -qO "$BUILD_DIR/nginx-$ver.tar.gz" "https://nginx.org/download/nginx-$ver.tar.gz"
-		tar -xzf "$BUILD_DIR/nginx-$ver.tar.gz" -C "$BUILD_DIR"
-	fi
-
-	info "Building ndk/lua modules for nginx $ver"
+compile_nginx_modules() {
+	local src="$1"
 	(
+		umask 022
 		cd "$src" || exit 1
 		export LUAJIT_LIB LUAJIT_INC
-		# A fresh objs/ keeps objects from an older configure, such as one without OpenSSL, out of the build.
-		rm -rf objs
+		# A fresh objs/ and Makefile keep state from an older configure, such as one without OpenSSL, out of the build.
+		rm -rf objs Makefile || exit 1
 		info "Configuring build"
 		# Without OpenSSL the lua module has no ngx.hmac_sha1, which upstream calls on every request.
 		./configure \
@@ -166,19 +134,99 @@ build_lua_module() {
 			--with-http_ssl_module \
 			--with-ld-opt="-Wl,-rpath,$LUAJIT_LIB" \
 			--add-dynamic-module="$BUILD_DIR/ngx_devel_kit" \
-			--add-dynamic-module="$BUILD_DIR/lua-nginx-module"
+			--add-dynamic-module="$BUILD_DIR/lua-nginx-module" || exit 1
 		info "Compiling modules"
-		make modules
-		info "Installing modules to $modules_path"
-		install -m 0644 objs/ndk_http_module.so "$modules_path/"
-		install -m 0644 objs/ngx_http_lua_module.so "$modules_path/"
-		# Relabel SELinux: .so kebawa label home dari $BUILD_DIR, tanpa ini nginx (httpd_t) gagal load.
-		if command -v restorecon >/dev/null; then
-			info "Restoring SELinux context on modules"
-			restorecon -F "$modules_path/ndk_http_module.so" "$modules_path/ngx_http_lua_module.so" ||
-				warn "restorecon failed (continuing)"
+		make -j"$(nproc 2>/dev/null || echo 1)" modules || exit 1
+	)
+}
+
+build_lua_module() {
+	local ver src modules_path repo d refreshed=0 unpack
+	ver="$("$NGINX_BIN" -v 2>&1 | sed -n 's#.*nginx/\([0-9][0-9.]*\).*#\1#p')"
+	[ -n "$ver" ] || die "cannot detect nginx version"
+	info "Detected nginx $ver"
+
+	install_build_deps
+	install -d -m 0755 "$BUILD_DIR"
+	(
+		umask 022
+		for repo in "${SOURCES[@]}"; do
+			if [ ! -d "$BUILD_DIR/${repo#*/}" ]; then
+				info "Downloading $repo"
+				git clone -q --depth=1 "https://github.com/$repo.git" "$BUILD_DIR/${repo#*/}"
+			fi
+		done
+
+		if [ ! -e "$ROOT$LUAJIT_LIB/libluajit-5.1.so" ]; then
+			info "Building LuaJIT into ${LUAJIT_LIB%/lib}"
+			make -C "$BUILD_DIR/luajit2" -j"$(nproc 2>/dev/null || echo 1)" PREFIX="${LUAJIT_LIB%/lib}"
+			make -C "$BUILD_DIR/luajit2" install PREFIX="${LUAJIT_LIB%/lib}" DESTDIR="$ROOT"
+		fi
+		# lua-nginx-module refuses to start without resty.core.
+		if [ ! -e "$ROOT$LUA_LIB_DIR/resty/core.lua" ]; then
+			info "Installing lua-resty-core and lua-resty-lrucache into $LUA_LIB_DIR"
+			make -C "$BUILD_DIR/lua-resty-core" install PREFIX=/usr/local DESTDIR="$ROOT"
+			make -C "$BUILD_DIR/lua-resty-lrucache" install PREFIX=/usr/local DESTDIR="$ROOT"
 		fi
 	)
+
+	modules_path="$(modules_path)"
+	mkdir -p "$modules_path"
+	src="$BUILD_DIR/nginx-$ver"
+	if [ ! -x "$src/configure" ]; then
+		info "Downloading nginx $ver source"
+		unpack="$BUILD_DIR/.unpack-nginx-$ver"
+		(
+			umask 022
+			rm -rf -- "$src" "$unpack"
+			mkdir -p "$unpack"
+			wget -qO "$BUILD_DIR/nginx-$ver.tar.gz.part" "https://nginx.org/download/nginx-$ver.tar.gz" || {
+				rm -rf -- "$BUILD_DIR/nginx-$ver.tar.gz.part" "$unpack"
+				exit 1
+			}
+			mv -f -- "$BUILD_DIR/nginx-$ver.tar.gz.part" "$BUILD_DIR/nginx-$ver.tar.gz"
+			tar --no-same-owner --no-same-permissions -xzf "$BUILD_DIR/nginx-$ver.tar.gz" -C "$unpack" || {
+				rm -rf -- "$unpack"
+				exit 1
+			}
+			mv -- "$unpack/nginx-$ver" "$src"
+			rmdir "$unpack"
+		)
+	fi
+
+	info "Building ndk/lua modules for nginx $ver"
+	if ! compile_nginx_modules "$src"; then
+		warn "Module build failed with cached sources; refreshing Lua module sources and retrying once"
+		(
+			umask 022
+			for repo in vision5/ngx_devel_kit openresty/lua-nginx-module openresty/lua-resty-core openresty/lua-resty-lrucache; do
+				d="$BUILD_DIR/${repo#*/}"
+				if [ -d "$d/.git" ]; then
+					info "Updating $repo"
+					git -C "$d" fetch -q --depth=1 origin
+					git -C "$d" reset -q --hard FETCH_HEAD
+				fi
+			done
+		)
+		compile_nginx_modules "$src"
+		refreshed=1
+	fi
+	if [ "$refreshed" -eq 1 ]; then
+		(
+			umask 022
+			make -C "$BUILD_DIR/lua-resty-core" install PREFIX=/usr/local DESTDIR="$ROOT"
+			make -C "$BUILD_DIR/lua-resty-lrucache" install PREFIX=/usr/local DESTDIR="$ROOT"
+		)
+	fi
+	info "Installing modules to $modules_path"
+	install -m 0644 "$src/objs/ndk_http_module.so" "$modules_path/"
+	install -m 0644 "$src/objs/ngx_http_lua_module.so" "$modules_path/"
+	# Relabel SELinux: .so kebawa label home dari $BUILD_DIR, tanpa ini nginx (httpd_t) gagal load.
+	if command -v restorecon >/dev/null; then
+		info "Restoring SELinux context on modules"
+		restorecon -F "$modules_path/ndk_http_module.so" "$modules_path/ngx_http_lua_module.so" ||
+			warn "restorecon failed (continuing)"
+	fi
 	info "Module build complete"
 }
 
@@ -190,35 +238,58 @@ lua_module_without_ssl() {
 }
 
 # ponytail: pakai `nginx -t` sebagai detektor mismatch — reuse cek versi bawaan nginx, gak perlu parse .so
+# Pass --no-restart when called from nginx-waf-modules.service (Before=nginx.service) to avoid restarting nginx mid-start.
 ensure_modules() {
-	local out
+	local restart=1 rebuilt=0 out
+	if [ "${1:-}" = "--no-restart" ]; then
+		restart=0
+	fi
+	mkdir -p "$ROOT/run"
+	exec 9>"$ROOT/run/nginx-waf-build.lock"
+	flock 9
 	info "Checking nginx config and module compatibility"
-	out="$(nginx_test 2>&1)" || true
-	# Rebuild only for "version NNNN instead of MMMM"; other errors (e.g. in waf.lua) are ignored here.
-	if grep -qE 'version [0-9]+ instead of [0-9]+' <<<"$out"; then
-		info "Module version mismatch detected; rebuilding"
-		build_lua_module
-		# A reload keeps the old nginx binary, which cannot load modules built for the upgraded one, so only a restart picks them up.
-		nginx_test || die "nginx -t still fails after the module rebuild"
-		info "Restarting nginx on the rebuilt modules"
-		systemctl restart nginx
-	elif lua_module_without_ssl; then
+	out="$(nginx_test 2>&1 9>&-)" || true
+	# Rebuild for version mismatch, binary incompatibility, or broken lua/ndk module loads; other errors (e.g. in site configs) are ignored here.
+	if grep -qE 'version [0-9]+ instead of [0-9]+|is not binary compatible|dlopen\(\) "[^"]*(ngx_http_lua_module|ndk_http_module)\.so" failed' <<<"$out"; then
+		info "Module incompatibility detected; rebuilding"
+		build_lua_module 9>&-
+		nginx_test 9>&- || die "nginx -t still fails after the module rebuild"
+		rebuilt=1
+	elif lua_module_without_ssl 9>&-; then
 		info "The Lua module was built without OpenSSL and lacks ngx.hmac_sha1; rebuilding"
-		build_lua_module
-		nginx_test || die "nginx -t fails after the module rebuild"
-		info "Restarting nginx on the rebuilt modules"
-		systemctl restart nginx
-	elif lua_module_missing; then
+		build_lua_module 9>&-
+		nginx_test 9>&- || die "nginx -t fails after the module rebuild"
+		rebuilt=1
+	elif lua_module_missing 9>&-; then
 		info "nginx has no Lua module; building it from source in $BUILD_DIR"
-		build_lua_module
-		load_lua_module "$(modules_path)" "$LUA_LIB_DIR/?.lua;;"
+		build_lua_module 9>&-
+		load_lua_module "$(modules_path 9>&-)" "$LUA_LIB_DIR/?.lua;;" 9>&-
 	else
 		info "Lua module present"
+	fi
+	# Release the build lock before restarting nginx so nginx-waf-modules.service does not deadlock on it.
+	flock -u 9
+	exec 9>&-
+	if [ "$rebuilt" -eq 1 ] && [ "$restart" -eq 1 ]; then
+		# A reload keeps the old nginx binary, which cannot load modules built for the upgraded one, so only a restart picks them up.
+		info "Restarting nginx on the rebuilt modules"
+		systemctl restart nginx
 	fi
 }
 
 # Owner the root update hook trusts; tests run unprivileged and pass their own uid.
 HOOK_UID="${HOOK_UID:-0}"
+
+parents_root_only() {
+	local p
+	p="$(realpath -e -- "$1" 2>/dev/null)" || return 1
+	[ -d "$p" ] || return 1
+	while true; do
+		[ -z "$(find "$p" -maxdepth 0 \( \( ! -uid 0 ! -uid "$HOOK_UID" \) -o \( -perm /022 ! -perm -1000 \) \) -print)" ] || return 1
+		[ "$p" != / ] || break
+		p="$(dirname -- "$p")"
+	done
+}
 
 # The hook runs this tree as root, so any account that can write to it, or to a parent directory, would gain root on the next nginx upgrade.
 # Every entry must belong to HOOK_UID and not be group- or world-writable; parents may also belong to root, and sticky ones such as /tmp may be world-writable.
@@ -226,17 +297,78 @@ writable_by_root_only() {
 	local p
 	p="$(realpath -e -- "$1" 2>/dev/null)" || return 1
 	[ -z "$(find "$p" \( ! -uid "$HOOK_UID" -o \( ! -type l -perm /022 \) \) -print -quit)" ] || return 1
-	while [ "$p" != / ]; do
-		p="$(dirname -- "$p")"
-		[ -z "$(find "$p" -maxdepth 0 \( \( ! -uid 0 ! -uid "$HOOK_UID" \) -o \( -perm /022 ! -perm -1000 \) \) -print)" ] || return 1
-	done
+	[ "$p" = / ] || parents_root_only "$(dirname -- "$p")"
 }
 
 # True when the package-manager hook may run the repo copy at $1 and BUILD_DIR as root.
 hook_is_safe() {
+	local parent parent_real
+	if [ ! -e "$BUILD_DIR" ] && [ ! -L "$BUILD_DIR" ]; then
+		parent="$(dirname -- "$BUILD_DIR")"
+		if parent_real="$(realpath -e -- "$parent" 2>/dev/null)" &&
+			parents_root_only "$parent_real" &&
+			[ -z "$(find "$parent_real" -maxdepth 0 -perm /022 -print)" ]; then
+			mkdir -m 0755 -- "$BUILD_DIR" 2>/dev/null || true
+		fi
+	fi
 	writable_by_root_only "$1" && writable_by_root_only "$BUILD_DIR" && return 0
 	warn "not installing the update hook, because it would run $1 and $BUILD_DIR as root; both, with every parent, must be owned by root and not group- or world-writable (e.g. BUILD_DIR=/usr/local/src/nginx-lua)"
 	return 1
+}
+
+write_if_changed() {
+	local target="$1" content="$2" dir tmp
+	if [ -f "$target" ] && cmp -s - "$target" <<<"$content"; then
+		return 1
+	fi
+	dir="$(dirname "$target")"
+	mkdir -p "$dir" || die "cannot create directory $dir"
+	tmp="$(mktemp "$dir/.tmp.XXXXXX")" || die "cannot create temp file in $dir"
+	if ! printf '%s\n' "$content" >"$tmp" || ! chmod 0644 "$tmp" || ! mv -f -- "$tmp" "$target"; then
+		rm -f -- "$tmp"
+		die "cannot write $target"
+	fi
+	return 0
+}
+
+systemd_reload_if_booted() {
+	if [ -d "$ROOT/run/systemd/system" ]; then
+		systemctl daemon-reload
+	fi
+}
+
+remove_systemd_hook() {
+	local changed=0 f dropin_dir
+	for f in "$ROOT/$SYSTEMD_UNIT" "$ROOT/$SYSTEMD_DROPIN"; do
+		if [ -e "$f" ] || [ -L "$f" ]; then
+			rm -f -- "$f"
+			changed=1
+		fi
+	done
+	dropin_dir="$(dirname "$ROOT/$SYSTEMD_DROPIN")"
+	if [ -d "$dropin_dir" ]; then
+		rmdir "$dropin_dir" 2>/dev/null || true
+	fi
+	if [ "$changed" -eq 1 ]; then
+		systemd_reload_if_booted
+	fi
+}
+
+# Rebuild incompatible Lua modules synchronously before nginx.service starts, so package upgrades that restart nginx succeed on the first try.
+install_systemd_hook() {
+	local script="$1" unit_body dropin_body changed=0
+	unit_body="$(printf '[Unit]\nDescription=Rebuild nginx WAF Lua modules after nginx upgrades\nAfter=network-online.target\nBefore=nginx.service\n\n[Service]\nType=oneshot\nTimeoutStartSec=300\nEnvironment="BUILD_DIR=%s"\nExecStart=%s --modules-only\n' "$BUILD_DIR" "$script")"
+	dropin_body="$(printf '[Unit]\nWants=nginx-waf-modules.service\nAfter=nginx-waf-modules.service\n')"
+	if write_if_changed "$ROOT/$SYSTEMD_UNIT" "$unit_body"; then changed=1; fi
+	if write_if_changed "$ROOT/$SYSTEMD_DROPIN" "$dropin_body"; then changed=1; fi
+	if [ "$changed" -eq 1 ]; then
+		if [ -z "$ROOT" ] && command -v restorecon >/dev/null; then
+			restorecon -RF "$ROOT/$SYSTEMD_UNIT" "$(dirname "$ROOT/$SYSTEMD_DROPIN")" ||
+				warn "restorecon failed on systemd hook units (continuing)"
+		fi
+		systemd_reload_if_booted
+	fi
+	info "Installed the systemd pre-start hook at $ROOT/$SYSTEMD_UNIT"
 }
 
 ensure_stats_dir() {
