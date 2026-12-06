@@ -26,11 +26,13 @@ tee "$T/bin/nginx" >/dev/null <<'EOF'
 #!/bin/sh
 c="$ROOT/etc/nginx/nginx.conf"
 case "$1" in
--v) echo "nginx version: nginx/1.2.3" >&2; exit 0 ;;
+-v) echo "nginx version: nginx/1.2.3${NGINX_VER_SUFFIX:-}" >&2; exit 0 ;;
 -V) echo "configure arguments: --prefix=/etc/nginx --conf-path=$c --modules-path=$ROOT/modules" >&2; exit 0 ;;
 esac
 mkdir -p "$ROOT/run"; : >>"$ROOT/run/nginx.pid"
 if [ -e "$ROOT/mismatch" ]; then echo 'nginx: [emerg] module "ngx_http_lua_module.so" version 1002002 instead of 1002003' >&2; exit 1; fi
+if [ -e "$ROOT/compat" ]; then echo 'nginx: [emerg] module "ngx_http_lua_module.so" is not binary compatible' >&2; exit 1; fi
+if [ -e "$ROOT/dlopen" ]; then echo 'nginx: [emerg] dlopen() "/etc/nginx/modules/ngx_http_lua_module.so" failed (cannot open shared object file)' >&2; exit 1; fi
 [ -z "$NGINX_FAIL" ] || exit 1
 waf=
 if [ -e "$ROOT/etc/nginx/conf.d/waf.conf" ] && { [ -z "$NGINX_NO_CONFD" ] || grep -qF 'include /etc/nginx/conf.d/waf.conf;' "$c" 2>/dev/null; }; then waf=1; fi
@@ -52,7 +54,27 @@ echo "$*" >>"$ROOT/systemctl.log"
 EOF
 tee "$T/bin/make" >/dev/null <<'EOF'
 #!/bin/sh
-rm -f "$ROOT/mismatch"
+if [ -e /proc/self/fd/9 ]; then
+	echo "fd 9 leaked into make" >&2
+	exit 1
+fi
+echo "$*" >>"$ROOT/make.log"
+case " $* " in
+*" modules "*)
+	echo modules >>"$ROOT/make-modules.log"
+	if [ -e "$ROOT/make-sleep" ]; then
+		sleep 0.3
+	fi
+	if [ -e "$ROOT/make-fail-always" ]; then
+		exit 1
+	fi
+	if [ -e "$ROOT/make-fail-once" ]; then
+		rm -f "$ROOT/make-fail-once"
+		exit 1
+	fi
+	rm -f "$ROOT/mismatch" "$ROOT/compat" "$ROOT/dlopen"
+	;;
+esac
 EOF
 tee "$T/bin/dpkg-query" >/dev/null <<'EOF'
 #!/bin/sh
@@ -60,8 +82,12 @@ echo 'install ok installed'
 EOF
 tee "$T/bin/git" >/dev/null <<'EOF'
 #!/bin/sh
+if [ "$1" = -C ]; then
+	echo "$*" >>"$ROOT/git.log"
+	exit 0
+fi
 for dir; do :; done
-mkdir -p "$dir"
+mkdir -p "$dir/.git"
 EOF
 # rpm and dpkg-query report every package as installed, so the test never reaches the real dnf or apt; restorecon must not relabel scratch files.
 printf '#!/bin/sh\n' | tee "$T/bin/rpm" "$T/bin/restorecon" >/dev/null
@@ -81,6 +107,10 @@ chmod +x "$T"/bin/*
 # The configure stub writes the modules itself, and only a build with OpenSSL gets the hmac_sha1 name, as in the real lua module.
 tee "$T/configure" >/dev/null <<'EOF'
 #!/bin/sh
+if [ -e "$ROOT/configure-fail-once" ]; then
+	rm -f "$ROOT/configure-fail-once"
+	exit 1
+fi
 mkdir -p objs
 : >objs/ndk_http_module.so
 case " $* " in *" --with-http_ssl_module "*) echo hmac_sha1 ;; esac >objs/ngx_http_lua_module.so
@@ -90,7 +120,9 @@ mkdir -p "$T/build/nginx-1.2.3"
 cp "$T/configure" "$T/build/nginx-1.2.3/configure"
 
 run() {
-	PATH="$T/bin:$PATH" ROOT="$R" URL="file://$T/upstream.lua" BUILD_DIR="${BUILD_DIR:-$T/build}" bash "$SCRIPTS/$1" >"$T/out.log" 2>&1
+	local script="$1"
+	shift
+	PATH="$T/bin:$PATH" ROOT="$R" URL="file://$T/upstream.lua" BUILD_DIR="${BUILD_DIR:-$T/build}" bash "$SCRIPTS/$script" "$@" >"$T/out.log" 2>&1
 }
 
 secret() {
@@ -189,11 +221,11 @@ load_module $R/modules/ngx_http_lua_module.so;"
 	[ "$(reloads)" -eq 5 ] || fail "update reloaded nginx without waf.conf loaded"
 	printf '%s\nevents {}\nhttp {\n}\n' "$lm" >"$R/etc/nginx/nginx.conf"
 
-	# Modules left behind by an nginx upgrade are rebuilt and picked up by a restart, and the package manager reruns the update after nginx upgrades.
-	# The hook is only installed while the tree it runs as root is writable by its owner alone, so this runs a private copy owned by the test user.
+	# Modules left behind by an nginx upgrade are rebuilt and picked up by a restart, and both systemd and the package manager hooks are installed.
+	# The hooks are only installed while the tree they run as root is writable by its owner alone, so this runs a private copy owned by the test user.
 	h="$T/hook-$platform"
 	b="$h/build"
-	mkdir -p "$b/nginx-1.2.3"
+	mkdir -p "$b/nginx-1.2.3" "$R/run/systemd/system"
 	cp -r "$SCRIPTS" "$SCRIPTS/../config" "$h/"
 	cp "$T/configure" "$b/nginx-1.2.3/configure"
 	touch "$R/mismatch"
@@ -201,20 +233,134 @@ load_module $R/modules/ngx_http_lua_module.so;"
 	SCRIPTS="$h/scripts" HOOK_UID="$(id -u)" BUILD_DIR="$b" run "update-$platform.sh" || fail "update with stale modules exited non-zero: $(cat "$T/out.log")"
 	[ ! -e "$R/mismatch" ] || fail "stale modules were not rebuilt"
 	grep -qx 'restart nginx' "$R/systemctl.log" || fail "nginx was not restarted on the rebuilt modules"
+	[ "$(grep -cx 'daemon-reload' "$R/systemctl.log")" -eq 1 ] || fail "systemd daemon-reload did not run once after installing units: $(cat "$R/systemctl.log")"
+	unit="$R/etc/systemd/system/nginx-waf-modules.service"
+	dropin="$R/etc/systemd/system/nginx.service.d/waf-modules.conf"
+	grep -qxF "ExecStart=$h/scripts/update-$platform.sh --modules-only" "$unit" || fail "systemd unit missing ExecStart: $(cat "$unit" 2>&1)"
+	grep -qxF "Environment=\"BUILD_DIR=$b\"" "$unit" || fail "systemd unit missing BUILD_DIR: $(cat "$unit" 2>&1)"
+	grep -qxF 'After=network-online.target' "$unit" || fail "systemd unit missing After=network-online.target"
+	grep -qxF 'Before=nginx.service' "$unit" || fail "systemd unit missing Before=nginx.service"
+	grep -qxF 'Wants=nginx-waf-modules.service' "$dropin" || fail "systemd drop-in missing Wants: $(cat "$dropin" 2>&1)"
+	grep -qxF 'After=nginx-waf-modules.service' "$dropin" || fail "systemd drop-in missing After: $(cat "$dropin" 2>&1)"
 	if [ "$platform" = rpm ]; then
 		hook="$R/etc/dnf/plugins/post-transaction-actions.d/nginx-waf.action"
-		want="nginx*:in:/usr/bin/env BUILD_DIR=$b $h/scripts/update-rpm.sh"
+		want="nginx*:in:/usr/bin/env BUILD_DIR=$b $h/scripts/update-rpm.sh --on-upgrade"
 	else
 		hook="$R/etc/apt/apt.conf.d/99nginx-waf"
-		want="DPkg::Post-Invoke { \"/usr/bin/env BUILD_DIR=$b $h/scripts/update-deb.sh || true\"; };"
+		want="DPkg::Post-Invoke { \"/usr/bin/env BUILD_DIR=$b $h/scripts/update-deb.sh --on-upgrade || true\"; };"
 	fi
 	grep -qxF "$want" "$hook" || fail "update hook missing or wrong: $(cat "$T/out.log" "$hook" 2>&1)"
 
-	# A build tree that others can write to would hand them root, so the hook is removed instead.
+	# Re-running with identical systemd units does not trigger another daemon-reload.
+	SCRIPTS="$h/scripts" HOOK_UID="$(id -u)" BUILD_DIR="$b" run "update-$platform.sh" || fail "rerun with installed hooks exited non-zero: $(cat "$T/out.log")"
+	[ "$(grep -cx 'daemon-reload' "$R/systemctl.log")" -eq 1 ] || fail "idempotent rerun called daemon-reload again"
+
+	# On dnf5 hosts, install the libdnf5-plugin-actions hook and remove the dnf4 hook.
+	if [ "$platform" = rpm ]; then
+		mkdir -p "$R/etc/dnf/libdnf5-plugins"
+		SCRIPTS="$h/scripts" HOOK_UID="$(id -u)" BUILD_DIR="$b" run "update-rpm.sh" || fail "dnf5 hook install exited non-zero: $(cat "$T/out.log")"
+		hook5="$R/etc/dnf/libdnf5-plugins/actions.d/nginx-waf.actions"
+		want5="post_transaction:nginx*:in::/usr/bin/env BUILD_DIR=$b $h/scripts/update-rpm.sh --on-upgrade"
+		grep -qxF "$want5" "$hook5" || fail "dnf5 hook missing or wrong: $(cat "$T/out.log" "$hook5" 2>&1)"
+		[ ! -e "$hook" ] || fail "dnf4 hook left behind on dnf5 host"
+		hook="$hook5"
+	fi
+
+	# --modules-only rebuilds binary-incompatible and dlopen-failed modules without restarting nginx or syncing WAF files.
+	restarts="$(grep -cx 'restart nginx' "$R/systemctl.log")"
+	touch "$R/compat"
+	NGINX_VER_SUFFIX=' (Ubuntu)' SCRIPTS="$h/scripts" BUILD_DIR="$b" run "update-$platform.sh" --modules-only || fail "--modules-only failed on binary incompatibility: $(cat "$T/out.log")"
+	[ ! -e "$R/compat" ] || fail "binary-incompatible module was not rebuilt"
+	[ "$(grep -cx 'restart nginx' "$R/systemctl.log")" -eq "$restarts" ] || fail "--modules-only restarted nginx"
+	! grep -q 'Downloading upstream WAF' "$T/out.log" || fail "--modules-only ran sync_waf"
+
+	touch "$R/dlopen"
+	SCRIPTS="$h/scripts" BUILD_DIR="$b" run "update-$platform.sh" --modules-only || fail "--modules-only failed on dlopen error: $(cat "$T/out.log")"
+	[ ! -e "$R/dlopen" ] || fail "dlopen-failed module was not rebuilt"
+
+	# --on-upgrade rebuilds mismatched modules and restarts nginx, without syncing WAF files.
+	touch "$R/mismatch"
+	SCRIPTS="$h/scripts" BUILD_DIR="$b" run "update-$platform.sh" --on-upgrade || fail "--on-upgrade failed on mismatch: $(cat "$T/out.log")"
+	[ ! -e "$R/mismatch" ] || fail "--on-upgrade did not rebuild mismatched module"
+	[ "$(grep -cx 'restart nginx' "$R/systemctl.log")" -eq $((restarts + 1)) ] || fail "--on-upgrade did not restart nginx"
+	! grep -q 'Downloading upstream WAF' "$T/out.log" || fail "--on-upgrade ran sync_waf"
+
+	# A failed compile (either ./configure or make modules) with cached Lua module sources refreshes them once and retries.
+	rm -f "$R/git.log" "$R/make.log" "$R/make-modules.log"
+	touch "$R/mismatch" "$R/configure-fail-once"
+	SCRIPTS="$h/scripts" BUILD_DIR="$b" run "update-$platform.sh" --modules-only || fail "module retry after configure failure exited non-zero: $(cat "$T/out.log")"
+	[ ! -e "$R/mismatch" ] || fail "retry after configure failure did not rebuild mismatched module"
+	grep -q 'WARN: Module build failed with cached sources' "$T/out.log" || fail "configure failure did not trigger source refresh retry: $(cat "$T/out.log")"
+	[ "$(wc -l <"$R/make-modules.log")" -eq 1 ] || fail "make modules ran despite failed configure: $(cat "$R/make-modules.log")"
+	grep -q 'lua-nginx-module fetch' "$R/git.log" || fail "retry did not refresh lua-nginx-module: $(cat "$R/git.log" 2>&1)"
+	grep -q 'lua-resty-core install' "$R/make.log" || fail "successful retry did not reinstall refreshed lua-resty-core"
+
+	rm -f "$R/git.log" "$R/make.log"
+	touch "$R/mismatch" "$R/make-fail-once"
+	SCRIPTS="$h/scripts" BUILD_DIR="$b" run "update-$platform.sh" --modules-only || fail "module retry after make failure exited non-zero: $(cat "$T/out.log")"
+	[ ! -e "$R/mismatch" ] || fail "retry did not rebuild mismatched module"
+	grep -q 'WARN: Module build failed with cached sources' "$T/out.log" || fail "retry did not warn about refreshing sources: $(cat "$T/out.log")"
+	grep -q 'lua-nginx-module fetch' "$R/git.log" || fail "retry did not refresh lua-nginx-module: $(cat "$R/git.log" 2>&1)"
+
+	# When the retry build also fails, lua-resty-core is not prematurely overwritten.
+	rm -f "$R/make.log"
+	mkdir -p "$R/usr/local/lib/lua/resty"
+	: >"$R/usr/local/lib/lua/resty/core.lua"
+	touch "$R/mismatch" "$R/make-fail-always"
+	if SCRIPTS="$h/scripts" BUILD_DIR="$b" run "update-$platform.sh" --modules-only; then fail "always-failing make succeeded"; fi
+	rm -f "$R/make-fail-always" "$R/mismatch"
+	! grep -q 'lua-resty-core install' "$R/make.log" || fail "failed retry prematurely installed lua-resty-core: $(cat "$R/make.log")"
+
+	# Concurrent --modules-only invocations serialize on the build lock and rebuild only once.
+	rm -f "$R/make-modules.log"
+	touch "$R/mismatch" "$R/make-sleep"
+	PATH="$T/bin:$PATH" ROOT="$R" URL="file://$T/upstream.lua" BUILD_DIR="$b" bash "$h/scripts/update-$platform.sh" --modules-only >"$T/p1.log" 2>&1 &
+	p1=$!
+	PATH="$T/bin:$PATH" ROOT="$R" URL="file://$T/upstream.lua" BUILD_DIR="$b" bash "$h/scripts/update-$platform.sh" --modules-only >"$T/p2.log" 2>&1 &
+	p2=$!
+	wait "$p1" || fail "concurrent --modules-only #1 failed: $(cat "$T/p1.log")"
+	wait "$p2" || fail "concurrent --modules-only #2 failed: $(cat "$T/p2.log")"
+	rm -f "$R/make-sleep"
+	[ ! -e "$R/mismatch" ] || fail "concurrent --modules-only did not rebuild mismatched module"
+	[ "$(wc -l <"$R/make-modules.log")" -eq 1 ] || fail "concurrent --modules-only rebuilt more than once: $(wc -l <"$R/make-modules.log")"
+
+	# Unknown or extra options fail closed.
+	if SCRIPTS="$h/scripts" BUILD_DIR="$b" run "update-$platform.sh" --bogus; then fail "unknown option succeeded"; fi
+	grep -q 'ERROR: unknown option: --bogus' "$T/out.log" || fail "unknown option error missing: $(cat "$T/out.log")"
+	if SCRIPTS="$h/scripts" BUILD_DIR="$b" run "update-$platform.sh" --modules-only --extra; then fail "extra argument succeeded"; fi
+	grep -q 'ERROR: unexpected argument: --extra' "$T/out.log" || fail "extra argument error missing: $(cat "$T/out.log")"
+
+	# A build tree that others can write to would hand them root, so both package and systemd hooks are removed instead.
 	chmod g+w "$b/nginx-1.2.3/configure"
 	SCRIPTS="$h/scripts" HOOK_UID="$(id -u)" BUILD_DIR="$b" run "update-$platform.sh" || fail "update with a writable build tree exited non-zero: $(cat "$T/out.log")"
 	grep -q 'WARN: not installing the update hook' "$T/out.log" || fail "writable build tree did not block the update hook"
 	[ ! -e "$hook" ] || fail "update hook kept although the build tree is group-writable"
+	[ ! -e "$unit" ] || fail "systemd unit kept although the build tree is group-writable"
+	[ ! -e "$dropin" ] || fail "systemd drop-in kept although the build tree is group-writable"
+	[ ! -d "$(dirname "$dropin")" ] || fail "empty systemd drop-in dir kept after removal"
+	[ "$(grep -cx 'daemon-reload' "$R/systemctl.log")" -eq 2 ] || fail "removing systemd units did not trigger daemon-reload"
+
+	# A missing BUILD_DIR under a safe parent is created (0755) and hooks are installed; unsafe parents or broken symlinks are refused.
+	chmod g-w "$b/nginx-1.2.3/configure"
+	SCRIPTS="$h/scripts" HOOK_UID="$(id -u)" BUILD_DIR="$h/fresh-build" run "update-$platform.sh" || fail "update with missing BUILD_DIR under safe parent exited non-zero: $(cat "$T/out.log")"
+	[ -d "$h/fresh-build" ] || fail "missing BUILD_DIR was not created under safe parent"
+	[ "$(stat -c %a "$h/fresh-build")" = 755 ] || fail "created BUILD_DIR mode is not 755"
+	grep -qxF "Environment=\"BUILD_DIR=$h/fresh-build\"" "$unit" || fail "systemd unit missing fresh-build BUILD_DIR"
+	grep -qF "BUILD_DIR=$h/fresh-build " "$hook" || fail "package hook missing fresh-build BUILD_DIR"
+
+	mkdir -p "$h/bad-parent"
+	chmod 0775 "$h/bad-parent"
+	SCRIPTS="$h/scripts" HOOK_UID="$(id -u)" BUILD_DIR="$h/bad-parent/build" run "update-$platform.sh" || fail "update with missing BUILD_DIR under group-writable parent exited non-zero: $(cat "$T/out.log")"
+	[ ! -e "$h/bad-parent/build" ] || fail "BUILD_DIR was created under group-writable parent"
+	grep -q 'WARN: not installing the update hook' "$T/out.log" || fail "group-writable parent did not block hook install"
+	[ ! -e "$hook" ] && [ ! -e "$unit" ] && [ ! -e "$dropin" ] || fail "hooks kept despite group-writable parent"
+	rmdir "$h/bad-parent"
+
+	ln -s "$h/nonexistent-target" "$h/dangling-build"
+	SCRIPTS="$h/scripts" HOOK_UID="$(id -u)" BUILD_DIR="$h/dangling-build" run "update-$platform.sh" || fail "update with dangling BUILD_DIR symlink exited non-zero: $(cat "$T/out.log")"
+	[ -L "$h/dangling-build" ] && [ ! -e "$h/dangling-build" ] || fail "dangling BUILD_DIR symlink was replaced"
+	grep -q 'WARN: not installing the update hook' "$T/out.log" || fail "dangling BUILD_DIR symlink did not block hook install"
+	[ ! -e "$hook" ] && [ ! -e "$unit" ] && [ ! -e "$dropin" ] || fail "hooks installed for dangling BUILD_DIR symlink"
 
 	# A Lua module built without OpenSSL lacks ngx.hmac_sha1, which upstream calls on every request, so it is rebuilt with OpenSSL and nginx restarts.
 	restarts="$(grep -cx 'restart nginx' "$R/systemctl.log")"
@@ -288,10 +434,12 @@ EOF
 printf '#!/bin/sh\n' >"$T/bin/chown"
 chmod +x "$T/bin/ssh" "$T/bin/sudo" "$T/bin/chown"
 cp -r "$SCRIPTS" "$SCRIPTS/../config" "$SCRIPTS/../lua" "$T/repo/"
+chmod g+w "$T/repo/scripts/update-deb.sh"
 deploy() {
 	PATH="$T/bin:$PATH" ROOT="$R" URL="file://$T/upstream.lua" BUILD_DIR="$T/build" bash "$T/repo/scripts/deploy.sh" host >"$T/out.log" 2>&1
 }
 deploy || fail "deploy exited non-zero: $(cat "$T/out.log")"
+[ -z "$(find "$R/opt/nginx-waf" ! -type l -perm /022 -print -quit)" ] || fail "deploy left group- or world-writable files in /opt/nginx-waf"
 # Each password prompt is announced, and every step reports at a level.
 grep -q 'INFO: Connecting to host over ssh; type the ssh password' "$T/out.log" || fail "deploy did not announce the ssh password prompt: $(cat "$T/out.log")"
 grep -q 'INFO: Running the installer as root on host; type the sudo password' "$T/out.log" || fail "deploy did not announce the sudo password prompt"
