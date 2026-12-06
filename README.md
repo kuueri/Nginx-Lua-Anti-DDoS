@@ -104,19 +104,24 @@ The update script installs only missing build packages through the system packag
 
 ### nginx upgrades
 
-After an nginx package upgrade, source-built modules no longer match the new nginx binary.
-The update script rebuilds those modules from `BUILD_DIR` and restarts nginx.
-It also installs a package-manager hook to run the update script automatically after upgrades:
+After an nginx package upgrade, source-built modules can fail to load against the new nginx binary (version mismatch, binary incompatibility, or missing module files).
+The update script detects those errors, rebuilds the modules in parallel from `BUILD_DIR`, refreshes the Lua module sources once if compilation against a newer nginx API fails, and restarts nginx.
+It installs two layers of hooks so nginx upgrades complete automatically without manual intervention:
 
-- On `rpm` systems (`dnf4`): a `post-transaction-actions` hook runs `update-rpm.sh` after nginx package upgrades.
-- On `deb` systems: a `dpkg` `Post-Invoke` hook in `/etc/apt/apt.conf.d/99nginx-waf` runs `update-deb.sh` after package runs.
+- On both `deb` and `rpm` systems: a `systemd` pre-start unit (`/etc/systemd/system/nginx-waf-modules.service`) wired into `nginx.service` via `/etc/systemd/system/nginx.service.d/waf-modules.conf` runs `update-deb.sh --modules-only` or `update-rpm.sh --modules-only` synchronously before `nginx.service` starts or restarts.
+  Because it runs before `nginx -t` inside `nginx.service`, package upgrades that restart nginx succeed on the first try without a `dpkg` or `dnf` error, even when no package-manager plugin is installed.
+- On `deb` systems: a `dpkg` `Post-Invoke` hook in `/etc/apt/apt.conf.d/99nginx-waf` runs `update-deb.sh --on-upgrade` for upgrades that only reload nginx instead of restarting it.
+- On `rpm` systems: a `dnf4` `post-transaction-actions` hook (`/etc/dnf/plugins/post-transaction-actions.d/nginx-waf.action`) or a `dnf5` `libdnf5-plugin-actions` hook (`/etc/dnf/libdnf5-plugins/actions.d/nginx-waf.actions`) runs `update-rpm.sh --on-upgrade` after nginx package changes.
 
-Because the hook runs as root, the script installs it only when `/opt/nginx-waf`, `BUILD_DIR`, and every parent directory meet both conditions:
+Both `--modules-only` and `--on-upgrade` check only module compatibility under a file lock (`/run/nginx-waf-build.lock`) and exit immediately when the installed modules already match.
+
+Because the hooks run as root, the script installs them only when `/opt/nginx-waf`, `BUILD_DIR`, and every parent directory meet both conditions:
 
 - Root owns the directory.
 - Neither group nor others can write to the directory.
 
-If either condition fails, the script removes any old hook and prints a warning.
+If either condition fails, the script removes all old hooks (both `systemd` and package-manager hooks) and prints a warning.
+`scripts/deploy.sh` removes group and other write permissions on `/opt/nginx-waf` automatically.
 To fix a build directory owned by a regular user, move it and lock its permissions:
 
 ```bash
@@ -125,8 +130,7 @@ sudo chown -R root:root /usr/local/src/nginx-lua
 sudo chmod -R go-w /usr/local/src/nginx-lua
 ```
 
-If the `dnf4` plugin is unavailable on an `rpm` system, the script prints a warning.
-In that case, run `update-rpm.sh` manually after each nginx upgrade.
+If the `dnf4` or `dnf5` plugin is unavailable on an `rpm` system, the script prints a warning, while the `systemd` pre-start hook remains active for nginx restarts.
 
 ## WAF behavior
 
