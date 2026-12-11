@@ -79,6 +79,12 @@ UNITS = [
     b"<!doctype ",
     b"<script",
     b"<#assign",
+    b";copy a ",
+    b";replace ",
+    b";create or replace ",
+    b";grant ",
+    b";prepare ",
+    b"load data ",
 ]
 ALPHABET = b"a'\"<>=(){}$:;|&/.-_ 01on\n%,"
 CANARY = rb"^(?i)(?s).*\$\{(?:jndi|[^}]*:[^}]*\}).*$"
@@ -92,15 +98,18 @@ end
 local function hex(s)
 	return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
 end
-for i, r in ipairs(g.WAF_URI_Request_table) do
+local function rules_for(primary, fallback)
+	return (g[primary] and #g[primary] > 0) and g[primary] or g[fallback]
+end
+for i, r in ipairs(rules_for("WAF_uri_rules", "WAF_URI_Request_table")) do
 	print("uri", i, hex("(?i)" .. shim(r[2])))
 end
-for i, r in ipairs(g.WAF_query_string_Request_table) do
+for i, r in ipairs(rules_for("WAF_query_rules", "WAF_query_string_Request_table")) do
 	local v = shim(r[2]):gsub("%%_", "_")
 	v = (v == ".*" or v == "^.*$") and ".*" or v:gsub(" ", "[ +%%20]*")
 	print("query", i, hex("^(?i)" .. v .. "$"))
 end
-for i, r in ipairs(g.WAF_Header_Request_table) do
+for i, r in ipairs(rules_for("WAF_header_rules", "WAF_Header_Request_table")) do
 	print("header", i, hex(shim(r[2])))
 end
 """

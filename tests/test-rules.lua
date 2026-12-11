@@ -14,11 +14,15 @@ local function bare(p)
 	return (p:gsub("[%^%$]", ""))
 end
 
+local function rules_for(primary, fallback)
+	return (g[primary] and #g[primary] > 0) and g[primary] or g[fallback]
+end
+
 local rules = { uri = {}, query = {}, header = {} }
-for _, r in ipairs(g.WAF_URI_Request_table) do
+for _, r in ipairs(rules_for("WAF_uri_rules", "WAF_URI_Request_table")) do
 	table.insert(rules.uri, { src = r[2], key = "^(?i)" .. bare(shim(r[1])) .. "$", val = "(?i)" .. shim(r[2]) })
 end
-for _, r in ipairs(g.WAF_query_string_Request_table) do
+for _, r in ipairs(rules_for("WAF_query_rules", "WAF_query_string_Request_table")) do
 	local v = shim(r[2]):gsub("%%_", "_")
 	v = (v == ".*" or v == "^.*$") and ".*" or v:gsub(" ", "[ +%%20]*")
 	table.insert(
@@ -26,7 +30,7 @@ for _, r in ipairs(g.WAF_query_string_Request_table) do
 		{ src = r[2], key = "^(?i)" .. bare(shim(r[1]):gsub("%%_", "_")) .. "$", val = "^(?i)" .. v .. "$" }
 	)
 end
-for _, r in ipairs(g.WAF_Header_Request_table) do
+for _, r in ipairs(rules_for("WAF_header_rules", "WAF_Header_Request_table")) do
 	table.insert(rules.header, { src = r[2], raw = r[1], clean = bare(shim(r[1])), val = shim(r[2]) })
 end
 -- The User-Agent whitelist gets no shim: modes 1 and 4 become "((?i)<lowercased pattern>)", the others "(<pattern>)".
@@ -628,6 +632,40 @@ local cases = {
 	{ false, "login", "POST:/admin/index.php" },
 	{ false, "login", "POST:/admin/modules/bibliography/index.php" },
 	{ false, "login", "POST:/handle/123456789/1" },
+	{ true, "uri", "/lib/oaipmh/oaidp-util.php" },
+	{ true, "uri", "/webpac/lib/oaipmh" },
+	{ true, "uri", "/files/chat/3a0a9ae828181d7626cabe0aca6bc8dc.txt" },
+	{ true, "uri", "/webpac/files/chat" },
+	{ false, "uri", "/files/chatroom-guide.pdf" },
+	{ true, "query", "1 AND CHR(65)=CHR(65)" },
+	{ true, "query", "1 AND current_database()=1" },
+	{ true, "query", "1 AND current_schema()=1" },
+	{ true, "query", "SELECT * FROM pg_user" },
+	{ true, "query", "SELECT * FROM pg_roles" },
+	{ true, "query", "pg_read_file('/etc/passwd')" },
+	{ true, "query", "pg_ls_dir('.')" },
+	{ true, "query", "pg_stat_file('/etc/passwd')" },
+	{ true, "query", "lo_import('/etc/passwd')" },
+	{ true, "query", "lo_export(123,'/tmp/a')" },
+	{ true, "query", "dblink('host=1.2.3.4')" },
+	{ true, "query", "@@secure_file_priv" },
+	{ true, "query", "@@plugin_dir" },
+	{ true, "query", "@@version_compile_os" },
+	{ true, "query", "LOAD DATA INFILE '/var/lib/mysql-files/zx.txt' INTO TABLE setting" },
+	{ true, "query", "LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE t" },
+	{ true, "query", ";REPLACE INTO biblio (biblio_id,title) VALUES (987654321,'ZXPROBE')--" },
+	{ true, "query", ";CREATE VIEW zxv AS TABLE setting--" },
+	{ true, "query", ";CREATE OR REPLACE VIEW zvp AS TABLE plugins--" },
+	{ true, "query", ";LOAD DATA INFILE '/tmp/a'--" },
+	{ true, "query", ";COPY cmd FROM PROGRAM 'id'" },
+	{ true, "query", ";COPY pg_user TO '/tmp/out'" },
+	{ true, "query", ";GRANT ALL ON biblio TO public" },
+	{ true, "query", ";PREPARE stmt FROM @s" },
+	{ false, "query", "Section 1; grant applications for library research" },
+	{ false, "query", "Phase 2; prepare students for final exams" },
+	{ false, "query", "Note; copy of manuscript from archive" },
+	{ false, "query", "Note; create a better index for readers" },
+	{ false, "query", "Part 1; replace damaged books in circulation" },
 }
 
 local function hits(c)
@@ -864,6 +902,9 @@ assert(
 )
 assert(g.content_type_fix == false, "content_type_fix must be false, or every request reaches the backend twice")
 assert(#g.WAF_POST_Request_table == 0, "WAF_POST_Request_table must stay empty")
+assert(#g.WAF_URI_Request_table == 0, "WAF_URI_Request_table must stay empty")
+assert(#g.WAF_query_string_Request_table == 0, "WAF_query_string_Request_table must stay empty")
+assert(#g.WAF_Header_Request_table == 0, "WAF_Header_Request_table must stay empty")
 assert(g.WAF_body_block == true, "WAF_body_block must be true")
 assert(g.WAF_cookie_block == true, "WAF_cookie_block must be true")
 if failed > 0 then

@@ -491,7 +491,12 @@ check(
 )
 
 for _, kind in ipairs({ "args", "headers" }) do
+	logs_emitted = {}
 	check(request("203.0.113.50", { truncated = kind }) == 403, "more than 100 " .. kind .. " must get 403")
+	check(
+		#logs_emitted > 0 and logs_emitted[1].msg:find("truncated", 1, true) ~= nil,
+		"truncated " .. kind .. " must log"
+	)
 end
 for _ = 1, 10 do
 	request("203.0.113.51", { truncated = "args" })
@@ -751,7 +756,14 @@ check(
 	request("198.51.100.210", { args = { ["x' union select 1,2--"] = true } }) == 403,
 	"a query argument name with a payload must get 403"
 )
-check(request("198.51.100.211", { args = { q = "union" } }) == 200, "query argument values are left to upstream")
+check(
+	request("198.51.100.211", { args = { q = "union" } }) == 403,
+	"a query argument value with a payload must get 403 in rewrite"
+)
+check(
+	request("198.51.100.211", { args = { q = "boom" } }) == 403,
+	"a regex error on a query argument value must block in rewrite"
+)
 check(
 	request("198.51.100.212", { args = { union = true }, internal = true }) == 200,
 	"an internal redirect must not check argument names again"
@@ -1212,6 +1224,38 @@ check(
 	stat("bans") == 2 and stat("cat:scanner") == 4 and stat("cat:sqli") == 8,
 	"error_page 403 -> 444 must still record stats and categories"
 )
+check(request("198.51.100.251", {
+	raw = "/bitstream/handle/123456789%20ORDER%20BY%201--%20-/3167/test.pdf",
+	uri = "/bitstream/handle/123456789 ORDER BY 1-- -/3167/test.pdf",
+}) == 403, "real rules: SQLi in URI path must get 403 in rewrite phase")
+check(stat("cat:sqli") == 9, "URI path SQLi must be classified as sqli")
+check(request("198.51.100.251", {
+	raw = "/bitstream/handle/123456789/3167/S1_NUR%20SAIFATUN%20NAFI'ATI.pdf",
+	uri = "/bitstream/handle/123456789/3167/S1_NUR SAIFATUN NAFI'ATI.pdf",
+}) == 200, "real rules: benign PDF filename with apostrophe must pass")
+check(
+	request("198.51.100.252", { raw = "/a/..%2fetc/passwd", uri = "/etc/passwd" }) == 403,
+	"real rules: raw URI traversal must get 403 in rewrite phase without upstream"
+)
+check(
+	request("198.51.100.253", { args = { q = "1 union select 2" } }) == 403,
+	"real rules: query value SQLi must get 403 in rewrite phase without upstream"
+)
+check(
+	request("198.51.100.254", { headers = { ["User-Agent"] = "${jndi:ldap://x/a}" } }) == 403,
+	"real rules: Log4Shell header must get 403 in rewrite phase without upstream"
+)
+check(
+	request("198.51.100.255", { headers = { ["X-Test"] = "() { :;}; id" } }) == 403,
+	"real rules: Shellshock header must get 403 in rewrite phase without upstream"
+)
+for idx, ai_ua in ipairs({ "ElevenlabsCrawler/1.0", "meta-webindexer/1.1", "IsonSearchBot/1.0" }) do
+	local ai_ip = "203.0.113." .. (170 + idx)
+	for _ = 1, 10 do
+		check(request(ai_ip, { ua = ai_ua }) == 200, ai_ua .. " within AI limit must pass")
+	end
+	check(request(ai_ip, { ua = ai_ua }) == 429, ai_ua .. " 11th request must get 429")
+end
 perl_in:close()
 perl_out:close()
 os.remove(fifo)

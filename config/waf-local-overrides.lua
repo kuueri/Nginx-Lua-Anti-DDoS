@@ -35,10 +35,9 @@ localized_global.user_agent_whitelist_table = {
 -- Its only Lua-pattern translation is %. into ".", so rules use regex escapes such as \. and never Lua ones such as %- or %/.
 -- [[...]] strings keep regex backslashes literal.
 
--- Upstream matches these case-insensitively and unanchored against the raw request path, before nginx decodes or normalizes it.
--- nginx and Tomcat decode %XX before they pick a file, so waf-ban.lua matches these rules again in the rewrite phase against $uri, the path after nginx decodes it and resolves "..".
--- So /%2eenv and shell%2ephp are blocked too, and the traversal rule only ever matches the raw path, where ".." is not resolved yet.
-localized_global.WAF_URI_Request_table = {
+-- waf-ban.lua matches these case-insensitively and unanchored against both the raw path and decoded $uri in the rewrite phase.
+-- WAF_URI_Request_table stays empty so upstream skips redundant access-phase scans.
+localized_global.WAF_uri_rules = {
 	{
 		"^.*$",
 		[[\.htaccess]],
@@ -96,6 +95,16 @@ localized_global.WAF_URI_Request_table = {
 	{
 		"^.*$",
 		"/files/backup(?:[/;]|$)",
+		"scanner",
+	},
+	{
+		"^.*$",
+		"/lib/oaipmh(?:[/;]|$)",
+		"scanner",
+	},
+	{
+		"^.*$",
+		"/files/chat(?:[/;]|$)",
 		"scanner",
 	},
 	-- Yii2 (INLISLite): local config files with database credentials and cookie validation keys, also as editor backups such as main-local.php~.
@@ -224,14 +233,13 @@ localized_global.WAF_URI_Request_table = {
 		"lfi",
 	},
 }
+localized_global.WAF_URI_Request_table = {}
 
--- Upstream decodes each query value and matches it against ^(?i)<pattern>$, so every pattern spans the whole value from (?s).* to .*.
+-- waf-ban.lua matches these in the rewrite phase against decoded $uri, query names and values, cookies, and bodies, wrapped as ^(?i)<pattern>$.
+-- WAF_query_string_Request_table stays empty so upstream skips redundant access-phase scans.
 -- (?s) lets "." cross a decoded %0A, which would otherwise stop the match and let the payload through.
--- Upstream also turns each space in a pattern into [ +%20]*, so patterns use \s instead.
--- Upstream uses an argument name only to pick rules, so waf-ban.lua also matches each name against these rules and answers a hit with 403; ?x'+union+select+1-- has no value at all.
--- Upstream matches names against ^(?i)<name>$ without the s flag, so a catch-all name is (?s).*, or a decoded %0A in a name such as q[a%0Ab] would skip every rule for that value.
--- The SQLi rules cover MySQL (SLiMS, WordPress) and PostgreSQL or Oracle (DSpace); POST and JSON bodies stay unchecked, see the POST table.
-localized_global.WAF_query_string_Request_table = {
+-- The SQLi rules cover MySQL (SLiMS, WordPress) and PostgreSQL or Oracle (DSpace); POST and JSON bodies stay unchecked by upstream, see the POST table.
+localized_global.WAF_query_rules = {
 	-- SQLi, UNION-based. "select" must be a whole word, so catalogue searches such as "trade union selection" pass.
 	-- (?>...) locks the first "union" to keep the match linear, because a match that hits the PCRE limit returns an error and upstream lets the request through.
 	{
@@ -264,7 +272,7 @@ localized_global.WAF_query_string_Request_table = {
 	-- MySQL reads an inline comment as a space, as in SLEEP/**/(5), so the tautology rule's possessive comment token may sit before the parenthesis.
 	{
 		"(?s).*",
-		[[(?s).*(?<![a-z_])(?:(?:sleep|pg_sleep(?:_for|_until)?|benchmark|extractvalue|updatexml|load_file|group_concat|concat|concat_ws|name_const|unhex|ifnull|make_set)(?:\s|/\*[^*]*+\*+/)*+\(|char(?:\s|/\*[^*]*+\*+/)*+\(\s*\d|(?:substr(?:ing)?|mid)(?:\s|/\*[^*]*+\*+/)*+\([^()]*,\s*\d+\s*,\s*\d+\s*\)).*]],
+		[[(?s).*(?<![a-z_])(?:(?:sleep|pg_sleep(?:_for|_until)?|benchmark|extractvalue|updatexml|load_file|group_concat|concat|concat_ws|name_const|unhex|ifnull|make_set)(?:\s|/\*[^*]*+\*+/)*+\(|cha?r(?:\s|/\*[^*]*+\*+/)*+\(\s*\d|(?:substr(?:ing)?|mid)(?:\s|/\*[^*]*+\*+/)*+\([^()]*,\s*\d+\s*,\s*\d+\s*\)).*]],
 		"sqli",
 	},
 	-- SQLi, a quote closed by a comment or terminator, such as admin'-- or admin'#.
@@ -293,14 +301,14 @@ localized_global.WAF_query_string_Request_table = {
 	-- An inline comment counts as a space, as in INTO/**/OUTFILE or USER/**/().
 	{
 		"(?s).*",
-		[[(?s).*(?:information_schema|mysql\.user|pg_catalog|pg_shadow|sqlite_master|@@(?:version|datadir|hostname|basedir)|into(?:\s|/\*[^*]*+\*+/)+(?:out|dump)file|(?<![a-z_])(?:version|database|user|current_user|schema)(?:\s|/\*[^*]*+\*+/)*+\(\s*\)|dbms_pipe|utl_http|utl_inaddr).*]],
+		[[(?s).*(?:information_schema|mysql\.user|pg_catalog|pg_shadow|sqlite_master|@@(?:version(?:_compile_os)?|datadir|hostname|basedir|secure_file_priv|plugin_dir)|into(?:\s|/\*[^*]*+\*+/)++(?:out|dump)file|load(?:\s|/\*[^*]*+\*+/)++data(?:\s|/\*[^*]*+\*+/)++(?:local(?:\s|/\*[^*]*+\*+/)++)?infile\b|(?<![a-z_])(?:version|database|user|current_user|schema)(?:\s|/\*[^*]*+\*+/)*+\(\s*\)|(?<![a-z_])(?:current_database|current_schema|pg_read_file|pg_ls_dir|pg_stat_file|lo_import|lo_export|dblink)(?:\s|/\*[^*]*+\*+/)*+\(|(?<![a-z_])(?:pg_user|pg_roles)(?![a-z0-9_])|dbms_pipe|utl_http|utl_inaddr).*]],
 		"sqli",
 	},
 	-- SQLi, a stacked statement that changes data or schema after ";", such as 1; DROP TABLE user or 1; DELETE FROM eperson.
 	-- The statement needs its object, so "Section 1; drop-in tutoring hours" passes.
 	{
 		"(?s).*",
-		[[(?s).*;\s*(?:(?:drop|alter|truncate)(?:\s|/\*[^*]*+\*+/)++(?:table|database|schema|user|view|index)\b|delete(?:\s|/\*[^*]*+\*+/)++from(?:\s|/\*[^*]*+\*+/)++\w|insert(?:\s|/\*[^*]*+\*+/)++into(?:\s|/\*[^*]*+\*+/)++\w|update(?:\s|/\*[^*]*+\*+/)++\w+(?:\s|/\*[^*]*+\*+/)++set(?:\s|/\*[^*]*+\*+/)++\w).*]],
+		[[(?s).*;\s*(?:(?:drop|alter|truncate)(?:\s|/\*[^*]*+\*+/)++(?:table|database|schema|user|view|index)\b|delete(?:\s|/\*[^*]*+\*+/)++from(?:\s|/\*[^*]*+\*+/)++\w|(?:insert|replace)(?:\s|/\*[^*]*+\*+/)++into(?:\s|/\*[^*]*+\*+/)++\w|update(?:\s|/\*[^*]*+\*+/)++\w+(?:\s|/\*[^*]*+\*+/)++set(?:\s|/\*[^*]*+\*+/)++\w|create(?:\s|/\*[^*]*+\*+/)++(?:or(?:\s|/\*[^*]*+\*+/)++replace(?:\s|/\*[^*]*+\*+/)++)?(?:view|table|function|procedure|trigger|user|event)\b|load(?:\s|/\*[^*]*+\*+/)++data\b|copy(?:\s|/\*[^*]*+\*+/)++[\w."]++(?:\s*+\([^()]*+\))?(?:\s|/\*[^*]*+\*+/)++(?:to|from)(?:\s|/\*[^*]*+\*+/)++(?:program\b|['"])|grant(?:\s|/\*[^*]*+\*+/)++(?:all|select|insert|update|delete|super|file|usage|privileges|role)\b|prepare(?:\s|/\*[^*]*+\*+/)++\w++(?:\s|/\*[^*]*+\*+/)++from\b).*]],
 		"sqli",
 	},
 	-- SQLi through sort parameters, a common WordPress plugin hole: only word characters, spaces, comma, dot, and dash pass.
@@ -428,9 +436,11 @@ localized_global.WAF_query_string_Request_table = {
 		"rce",
 	},
 }
+localized_global.WAF_query_string_Request_table = {}
 
--- Upstream matches header values raw, unanchored, and case-sensitively, so value patterns start with (?i).
-localized_global.WAF_Header_Request_table = {
+-- waf-ban.lua matches header values raw, unanchored, and case-sensitively in the rewrite phase, so value patterns start with (?i).
+-- WAF_Header_Request_table stays empty so upstream skips redundant access-phase scans.
+localized_global.WAF_header_rules = {
 	-- XSS through headers that apps decode, store, or show: a cookie that PHP decodes, or a Referer or User-Agent in an admin log view; raw or percent-encoded.
 	-- A quote also opens an event handler without any tag, because a log view may echo the value into an attribute.
 	{
@@ -489,12 +499,13 @@ localized_global.WAF_Header_Request_table = {
 		"cmdi",
 	},
 }
+localized_global.WAF_Header_Request_table = {}
 
 -- Any rule here makes upstream read every POST body, uploads included, into a Lua string, so the filter stays off.
 -- waf-ban.lua checks bodies instead, with the settings below.
 localized_global.WAF_POST_Request_table = {}
 
--- waf-ban.lua checks request bodies in the rewrite phase with WAF_query_string_Request_table; upstream never reads these two settings.
+-- waf-ban.lua checks request bodies in the rewrite phase with WAF_query_rules; upstream never reads these two settings.
 -- It checks each urlencoded field, each multipart field without a filename= parameter (PHP's test for a file), and each JSON object key and each JSON value under its innermost object key, unquoted so that {"color":"#ffffff"} passes, with its own parser because no JSON library is built in.
 -- JSON that does not parse or holds more than 1000 keys and values is checked as one text after its escapes are decoded; JSON nested deeper than 100 levels gets 413.
 -- An xml or +xml body gets one XML rule in waf-ban.lua instead, because Atom and SOAP tags such as <link> and attributes such as online= match the query XSS rules; a text/plain or untyped body is checked as JSON or XML when it starts with {, [, or <.
@@ -511,7 +522,7 @@ localized_global.WAF_body_skip = {
 	"^/wp%-json/wp/v2/",
 }
 
--- waf-ban.lua also checks each Cookie name and value, URL-decoded as PHP decodes them, with WAF_query_string_Request_table; upstream never reads this setting.
+-- waf-ban.lua also checks each Cookie name and value, URL-decoded as PHP decodes them, with WAF_query_rules; upstream never reads this setting.
 -- true answers a hit with 403, which counts toward a ban; the rules spare Yii2 signed cookies, PHP serialized strings, and JSON colors, which cookies carry.
 -- false only logs "Would block (log only) Request cookie prohibited", as a fallback for tuning; prefer a WAF_cookie_skip entry for one opaque token cookie.
 localized_global.WAF_cookie_block = true

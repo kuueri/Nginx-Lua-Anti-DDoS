@@ -90,6 +90,9 @@ if not lib then
 		"mistralai-user",
 		"duckassistbot",
 		"youbot",
+		"elevenlabscrawler",
+		"meta-webindexer",
+		"isonsearchbot",
 	}
 	local CRAWLERS = { "bot", "crawl", "spider", "slurp", "turnitin", "facebookexternalhit" }
 	local JSON_ESCAPES = { b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
@@ -140,9 +143,17 @@ if not lib then
 			or addr:find("^f[cd]")
 	end
 
-	local function compiled(name, prefix, suffix)
-		local rules = localized_global[name]
-		if cache[name] ~= rules then
+	local function rules_for(primary, fallback)
+		local rules = localized_global[primary]
+		if rules and #rules > 0 then
+			return rules
+		end
+		return localized_global[fallback] or {}
+	end
+
+	local function compiled(primary, fallback, prefix, suffix)
+		local rules = rules_for(primary, fallback)
+		if cache[primary] ~= rules then
 			local out = {}
 			for i, rule in ipairs(rules) do
 				local key = rule[1]:gsub("[%^%$]", "")
@@ -153,16 +164,13 @@ if not lib then
 					rule[3] or "other",
 				}
 			end
-			cache[name], cache[name .. " compiled"] = rules, out
+			cache[primary], cache[primary .. " compiled"] = rules, out
 		end
-		return cache[name .. " compiled"]
+		return cache[primary .. " compiled"]
 	end
 
 	local function compiled_headers()
-		local rules = localized_global.WAF_Header_Request_table
-		if not rules then
-			return {}
-		end
+		local rules = rules_for("WAF_header_rules", "WAF_Header_Request_table")
 		if cache.headers ~= rules then
 			local out = {}
 			for i, rule in ipairs(rules) do
@@ -554,7 +562,7 @@ if not lib then
 	end
 
 	local function rule_hit(fields, only_cat)
-		for i, rule in ipairs(compiled("WAF_query_string_Request_table", "^(?i)", "$")) do
+		for i, rule in ipairs(compiled("WAF_query_rules", "WAF_query_string_Request_table", "^(?i)", "$")) do
 			if not only_cat or rule[4] == only_cat then
 				for _, field in ipairs(fields) do
 					if rule[1] or ngx.re.find(field[1], rule[2], "jos") then
@@ -562,6 +570,42 @@ if not lib then
 						if from or err then
 							local name = field[1]:sub(1, 64):gsub("%c", "?")
 							return name .. ", WAF_query_string_Request_table rule " .. i .. (err and ", " .. err or ""),
+								rule[4]
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local function header_hit(headers)
+		if not headers or next(headers) == nil then
+			return
+		end
+		local rules = compiled_headers()
+		if #rules == 0 then
+			return
+		end
+		for name, values in pairs(headers) do
+			local k = tostring(name):lower()
+			local list = type(values) == "table" and values or { values }
+			for i, rule in ipairs(rules) do
+				local kmatch, _, kerr = k == rule[2] or k == rule[1]
+				if not kmatch then
+					kmatch, _, kerr = ngx.re.find(k, rule[1], "jo")
+				end
+				if kmatch or kerr then
+					if kerr then
+						return k:sub(1, 64):gsub("%c", "?") .. ", WAF_Header_Request_table rule " .. i .. ", " .. kerr,
+							rule[4]
+					end
+					for _, v in ipairs(list) do
+						local from, _, err = ngx.re.find(tostring(v), rule[3], "jo")
+						if from or err then
+							return k:sub(1, 64):gsub("%c", "?")
+								.. ", WAF_Header_Request_table rule "
+								.. i
+								.. (err and ", " .. err or ""),
 								rule[4]
 						end
 					end
@@ -613,7 +657,7 @@ if not lib then
 		local raw_path = q_pos and raw_uri:sub(1, q_pos - 1) or raw_uri
 		if raw_path ~= "" and raw_path ~= "/" then
 			local url = (ngx.var.scheme or "http") .. "://" .. (ngx.var.host or "") .. raw_uri
-			for _, rule in ipairs(compiled("WAF_URI_Request_table", "(?i)", "")) do
+			for _, rule in ipairs(compiled("WAF_uri_rules", "WAF_URI_Request_table", "(?i)", "")) do
 				if (rule[1] or ngx.re.find(url, rule[2], "jo")) and ngx.re.find(raw_path, rule[3], "jo") then
 					return rule[4]
 				end
@@ -916,6 +960,7 @@ if not lib then
 		compiled = compiled,
 		find = find,
 		rule_hit = rule_hit,
+		header_hit = header_hit,
 		evasion_hit = evasion_hit,
 		check_fields = check_fields,
 		record_hit = record_hit,
@@ -939,6 +984,7 @@ if phase == "rewrite" then
 	local args, args_err = ngx.req.get_uri_args()
 	local headers, headers_err = ngx.req.get_headers()
 	if args_err == "truncated" or headers_err == "truncated" then
+		lib.log_hit(args_err == "truncated" and "query arguments" or "headers", true, "truncated")
 		return ngx.exit(ngx.HTTP_FORBIDDEN)
 	end
 	ngx.ctx.waf_ban_checked = true
@@ -955,32 +1001,62 @@ if phase == "rewrite" then
 		lib.record_hit("protocol")
 		return ngx.exit(ngx.HTTP_FORBIDDEN)
 	end
-	local url = ngx.var.scheme .. "://" .. ngx.var.host .. ngx.var.request_uri
-	for i, rule in ipairs(lib.compiled("WAF_URI_Request_table", "(?i)", "")) do
-		local hit, _, err = rule[1]
-		if not hit then
-			hit, _, err = ngx.re.find(url, rule[2], "jo")
-		end
-		if hit or err then
-			hit, _, err = ngx.re.find(uri, rule[3], "jo")
-		end
-		if hit or err then
-			ngx.log(
-				ngx.STDERR,
-				"[WAF] Blocked Request URI prohibited after decoding: ",
-				ngx.var.request_uri,
-				" (WAF_URI_Request_table rule ",
-				i,
-				err and ", " .. err or "",
-				")"
-			)
-			ngx.ctx.waf_recorded = true
-			lib.record_hit(rule[4])
-			return ngx.exit(ngx.HTTP_FORBIDDEN)
+	local raw_uri = ngx.var.request_uri or ""
+	local q_pos = raw_uri:find("?", 1, true)
+	local raw_path = q_pos and raw_uri:sub(1, q_pos - 1) or raw_uri
+	local check_decoded = uri ~= "" and uri ~= "/"
+	local check_raw = raw_path ~= "" and raw_path ~= "/" and raw_path ~= uri
+	if check_decoded or check_raw then
+		local url = ngx.var.scheme .. "://" .. ngx.var.host .. raw_uri
+		for i, rule in ipairs(lib.compiled("WAF_uri_rules", "WAF_URI_Request_table", "(?i)", "")) do
+			local hit, _, err = rule[1]
+			if not hit then
+				hit, _, err = ngx.re.find(url, rule[2], "jo")
+			end
+			if hit and not err then
+				hit = false
+				if check_decoded then
+					hit, _, err = ngx.re.find(uri, rule[3], "jo")
+				end
+				if not hit and not err and check_raw then
+					hit, _, err = ngx.re.find(raw_path, rule[3], "jo")
+				end
+			end
+			if hit or err then
+				ngx.log(
+					ngx.STDERR,
+					"[WAF] Blocked Request URI prohibited: ",
+					raw_uri,
+					" (WAF_URI_Request_table rule ",
+					i,
+					err and ", " .. err or "",
+					")"
+				)
+				ngx.ctx.waf_recorded = true
+				lib.record_hit(rule[4])
+				return ngx.exit(ngx.HTTP_FORBIDDEN)
+			end
 		end
 	end
 	if ngx.req.is_internal() then
 		return
+	end
+	local reason, cat
+	if check_decoded then
+		reason, cat = lib.check_fields({ { "", uri } })
+		if reason then
+			lib.log_hit("URI", true, reason)
+			ngx.ctx.waf_recorded = true
+			lib.record_hit(cat)
+			return ngx.exit(ngx.HTTP_FORBIDDEN)
+		end
+	end
+	reason, cat = lib.header_hit(headers)
+	if reason then
+		lib.log_hit("header", true, reason)
+		ngx.ctx.waf_recorded = true
+		lib.record_hit(cat)
+		return ngx.exit(ngx.HTTP_FORBIDDEN)
 	end
 	local ua = (ngx.var.http_user_agent or ""):lower()
 	local agent = lib.find(lib.ai_agents, ua)
@@ -1037,19 +1113,23 @@ if phase == "rewrite" then
 		end
 		names[#names + 1] = { name, name }
 	end
-	local reason, cat = lib.check_fields(names)
-	if reason then
-		lib.log_hit("argument name", true, reason)
-		ngx.ctx.waf_recorded = true
-		lib.record_hit(cat)
-		return ngx.exit(ngx.HTTP_FORBIDDEN)
+	if #names > 0 then
+		reason, cat = lib.check_fields(names)
+		if reason then
+			lib.log_hit("argument name", true, reason)
+			ngx.ctx.waf_recorded = true
+			lib.record_hit(cat)
+			return ngx.exit(ngx.HTTP_FORBIDDEN)
+		end
 	end
-	reason, cat = lib.evasion_hit(arg_vals)
-	if reason then
-		lib.log_hit("argument value", true, reason)
-		ngx.ctx.waf_recorded = true
-		lib.record_hit(cat)
-		return ngx.exit(ngx.HTTP_FORBIDDEN)
+	if #arg_vals > 0 then
+		reason, cat = lib.check_fields(arg_vals)
+		if reason then
+			lib.log_hit("argument value", true, reason)
+			ngx.ctx.waf_recorded = true
+			lib.record_hit(cat)
+			return ngx.exit(ngx.HTTP_FORBIDDEN)
+		end
 	end
 	local cfields, creason, ccat = lib.cookie_fields()
 	if not cfields then
