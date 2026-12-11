@@ -29,9 +29,9 @@ Real nginx, LuaJIT, SELinux, and systemd behavior is observable only on a target
 ## WAF & Runtime Invariants
 
 - Read the comment above any entry in `config/waf-local-overrides.lua` or `config/nginx-waf.conf` before editing; each Lua override table replaces upstream wholesale.
-- Upstream wraps query value patterns as `^(?i)<pattern>$`: group top-level `|` alternatives, keep every rule linear (upstream treats PCRE errors as no match), and verify with `tests/test-rules.lua` and `tests/test-linear.py` (128 KB).
+- `waf-ban.lua` wraps `WAF_query_rules` patterns as `^(?i)<pattern>$`: group top-level `|` alternatives, keep every rule linear (a PCRE error now blocks, so a backtracking rule causes false 403s and bans), and verify with `tests/test-rules.lua` and `tests/test-linear.py` (128 KB).
   Keep `XML_RULE` tag scans in `config/waf-ban.lua` bounded at `<` or `>` and verify linearity with `tests/test-linear.py`.
-- `WAF_URI_Request_table` runs on both raw `request_uri` (upstream) and decoded `$uri` (`waf-ban.lua`); URI rules must hold on both paths.
+- `waf-ban.lua` runs `WAF_uri_rules` on both raw `request_uri` and decoded `$uri`; URI rules must hold on both paths, and upstream `WAF_*_Request_table` tables stay empty.
 - `config/waf-ban.lua` branches on `ngx.get_phase()` (`rewrite`, `access`, `log`): exit early before allocations, rely on upstream `exit_status = false` to set `ngx.ctx.waf_access_passed`, wrap `ngx.exit` in `access` and record rewrite-phase 403s before `ngx.exit` (so `error_page 403` internal redirects that wipe `ngx.ctx` or return `444` still count bans and stats), isolate `waf_bans` from `waf_strikes`, claim bans atomically via `bans:add`, and skip body/cookie/AI checks on `ngx.req.is_internal()`.
 - `config/waf-stats.lua` persists attack, ban, and per-category counters (`waf_stats 1m`) asynchronously from worker 0 to `/var/lib/nginx/waf/stats.txt` every 30 s and on graceful shutdown (`add` on load preserves live values across reloads); each rule in `config/waf-local-overrides.lua` carries its category as element 3, and upstream 403s are classified lazily in the `log` phase only.
 - Allow crawlers, scrapers, AI agents, and Turnitin under limits and ban only on attack payloads (`user_agent_blacklist_table` stays empty).
